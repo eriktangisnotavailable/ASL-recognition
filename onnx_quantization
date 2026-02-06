@@ -1,0 +1,71 @@
+import onnx
+import numpy as np
+from onnxruntime.quantization import (
+    quantize_static, CalibrationDataReader, QuantFormat, QuantType
+)
+import os
+from torch.utils.data import DataLoader, TensorDataset
+import data_loading as dl
+
+# === CONFIG ===
+MODEL_PATH = "models/dense_net_169_100_onnx_02.onnx"
+QUANTIZED_MODEL_PATH = "models/dense_net_169_100_onnx_quant_02.onnx"
+INPUT_NAME = "input"  # Make sure this matches your ONNX model's input name
+INPUT_SHAPE = (1, 2, 60, 67)
+classes = 100
+
+val_dataset = dl.loadData(classes, pad=False, split='val', data_path='WLASL2000/landmarks/', json_path='WLASL2000/WLASL_v0.3.json')
+val_loader = DataLoader(val_dataset, batch_size=32, shuffle=True, pin_memory=True)
+
+# === Dummy calibration reader (for post-training quantization) ===
+class TorchDataLoaderReader(CalibrationDataReader):
+    def __init__(self, dataloader, input_name, max_batches=50):
+        self.input_name = input_name
+        self.max_batches = max_batches
+        self.data_iter = self._prepare_data(dataloader)
+
+    def _prepare_data(self, dataloader):
+        inputs = []
+        for i, (x, _) in enumerate(dataloader):
+            if i >= self.max_batches:
+                break
+            # Make sure input shape is (N, C, H, W) and type is float32
+            inputs.append({self.input_name: x.numpy().astype('float32')})
+        return iter(inputs)
+
+    def get_next(self):
+        return next(self.data_iter, None)
+
+def quantize_model_static():
+    print(f"🔍 Loading ONNX model: {MODEL_PATH}")
+    
+    # Run static quantization (QDQ format)
+    print("⚙️  Running static quantization with QDQ (QLinearConv)...")
+    input_name = "input"  # Make sure this matches your ONNX model
+    dr = TorchDataLoaderReader(val_loader, INPUT_NAME)
+
+    quantize_static(
+        model_input=MODEL_PATH,
+        model_output=QUANTIZED_MODEL_PATH,
+        calibration_data_reader=dr,
+        quant_format=QuantFormat.QDQ,
+        weight_type=QuantType.QInt8,
+        activation_type=QuantType.QUInt8
+    )
+
+    print(f"✅ Quantized model saved to: {QUANTIZED_MODEL_PATH}")
+
+    # Verify
+    print("🔎 Verifying quantized model...")
+    model = onnx.load(QUANTIZED_MODEL_PATH)
+    onnx.checker.check_model(model)
+    print("✅ Quantized model is valid.")
+
+    # Optional: compare size
+    orig_size = os.path.getsize(MODEL_PATH) / 1024**2
+    quant_size = os.path.getsize(QUANTIZED_MODEL_PATH) / 1024**2
+    print(f"📦 Original size: {orig_size:.2f} MB")
+    print(f"📉 Quantized size: {quant_size:.2f} MB")
+
+if __name__ == "__main__":
+    quantize_model_static()
